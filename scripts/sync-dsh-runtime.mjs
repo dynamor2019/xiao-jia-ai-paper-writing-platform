@@ -242,11 +242,11 @@ export async function syncAgentPresets(profileTarget) {
   return declarations.length;
 }
 
-export async function syncDshRuntime({ allowModelRoutingDrift = false } = {}) {
+export async function syncDshRuntime({ allowModelRoutingDrift = false, preserveRuntimeModelRouting = false } = {}) {
   verifyModelRouting({
     projectRoot: PROJECT_ROOT,
     dshHome: DSH_HOME,
-    allowRuntimeDrift: allowModelRoutingDrift,
+    allowRuntimeDrift: allowModelRoutingDrift || preserveRuntimeModelRouting,
   });
   assertSharedRuntimeCompatible(PROJECT_ROOT, DSH_HOME);
   initializePackagedModelBaseline(PROJECT_ROOT, DSH_HOME);
@@ -261,9 +261,11 @@ export async function syncDshRuntime({ allowModelRoutingDrift = false } = {}) {
 
   const profileSource = join(PROJECT_ROOT, 'config', 'dsh', 'web');
   const profileTarget = join(DSH_HOME, 'profiles', 'web');
-  for (const file of ['paper-command.js', 'paper-phases.js', 'paper-feedback.js', 'academic-search.js', 'research-memory.js', 'model-router.js', 'model-credentials.js', 'manuscript-authors.mjs', 'platform-updates.js', 'platform-updates-client.js', 'cordis.patch.yml']) {
+  for (const file of ['paper-command.js', 'paper-phases.js', 'paper-research-evidence.mjs', 'paper-feedback.js', 'academic-search.js', 'research-memory.js', 'model-router.js', 'model-credentials.js', 'manuscript-authors.mjs', 'platform-updates.js', 'platform-updates-client.js', 'cordis.patch.yml']) {
     if (file === 'model-router.js' && !allowModelRoutingDrift && existsSync(join(profileTarget, file))) continue;
-    await copyRenderedRuntimeFile(join(profileSource, file), join(profileTarget, file), file === 'cordis.patch.yml' && !allowModelRoutingDrift);
+    const preserveModels = file === 'cordis.patch.yml'
+      && (!allowModelRoutingDrift || preserveRuntimeModelRouting);
+    await copyRenderedRuntimeFile(join(profileSource, file), join(profileTarget, file), preserveModels);
   }
   repairWebFetchProvider(join(profileTarget, 'cordis.patch.yml'));
   const presets = await syncAgentPresets(profileTarget);

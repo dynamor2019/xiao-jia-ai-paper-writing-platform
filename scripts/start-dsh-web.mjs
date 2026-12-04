@@ -83,7 +83,7 @@ process.env.NODE_PATH = join(npmPrefix, 'node_modules');
 process.env.DSH_PAPER_PROJECT_DIR = PROJECT_ROOT;
 process.env.PAPER_DATA_ROOT = dataRoot;
 
-const synced = await syncDshRuntime();
+const synced = await syncDshRuntime({ preserveRuntimeModelRouting: true });
 console.log(`论文平台配置已同步（${synced.skills} 个 skills）。`);
 
 process.env.DSH_PERMISSION_MODE ||= 'danger-full-access';

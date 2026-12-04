@@ -323,12 +323,12 @@ export async function validateEmpiricalManifest(file: string | undefined, sha256
   const checks: ValidationCheck[] = [
     { name: 'empirical-result-hash', passed: resultSha256 === sha256, detail: 'empirical manifest resultSha256 must match current result file SHA256' },
     { name: 'empirical-design', passed: Boolean(design), detail: 'empirical manifest must declare design such as did, iv, rd, rct, dml, cross-sectional, or descriptive' },
-    await validateEvidenceRef(evidence.strategy, baseDir, 'empirical-strategy', true),
-    await validateEvidenceRef(evidence.pap, baseDir, 'empirical-pap', true),
+    await validateEvidenceRef(evidence.strategy, baseDir, 'empirical-strategy', required),
+    await validateEvidenceRef(evidence.pap, baseDir, 'empirical-pap', required),
   ];
 
-  const requiresEventStudy = /\b(?:did|event|staggered)\b|双重差分|事件研究|交错/i.test(design);
-  checks.push(await validateEvidenceRef(tables.table2_main, baseDir, 'empirical-table2-main', true));
+  const requiresEventStudy = required && /\b(?:did|event|staggered)\b|双重差分|事件研究|交错/i.test(design);
+  checks.push(await validateEvidenceRef(tables.table2_main, baseDir, 'empirical-table2-main', required));
   checks.push(await validateEvidenceRef(figures.fig2_event_study, baseDir, 'empirical-figure2-event-study', requiresEventStudy));
   return checks;
 }

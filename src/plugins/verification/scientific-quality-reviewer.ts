@@ -93,15 +93,15 @@ export async function reviewScientificQuality(
 export async function reviseSectionsFromReviews(
   sections: Section[],
   reviews: ScientificReview[],
-  journalInstructions: string,
+  _journalInstructions: string,
   saveProgress?: (sections: Section[]) => void
 ): Promise<ToolResult<{ sections: Section[]; summary: string }>> {
   try {
     if (reviews.every((review) => review.findings.length === 0)) {
       return { success: true, data: { sections, summary: 'Reviewers requested no changes.' } };
     }
-    const reviewHash = digest(JSON.stringify({ reviews, journalInstructions, revisionPolicy: 3 }));
-    const plan = await revisionPlan(sections, reviews, journalInstructions, reviewHash);
+    const reviewHash = digest(JSON.stringify({ reviews, revisionPolicy: 4 }));
+    const plan = revisionPlan(sections, reviews, reviewHash);
     saveProgress?.(sections);
     const revised = [...sections];
     const unresolved: string[] = [];
@@ -118,7 +118,10 @@ export async function reviseSectionsFromReviews(
         console.warn(`[评审保护] ${id}: 保留原文，未解决意见留给最终科学审查`);
         continue;
       }
-      const content = canReuse ? cached!.content : await reviseSingleSection(section, revised, reviews, journalInstructions, () => saveProgress?.(revised));
+      const targetedReviews = reviews.map((review) => ({ ...review,
+        findings: review.findings.filter((finding) => findingTargetsSection(finding, section, sections))
+      })).filter((review) => review.findings.length > 0);
+      const content = canReuse ? cached!.content : await reviseSingleSection(section, revised, targetedReviews, () => saveProgress?.(revised));
       const knownMarkers = new Set(section.citations.map((citation) => citation.marker));
       const hasUnboundCitation = [...content.matchAll(/\[(\d+)\]/g)].some((match) => !knownMarkers.has(match[0]));
       if (hasUnboundCitation || (canonical && !canonicalRevisionIsSafe(section.content, content))) {
@@ -221,27 +224,23 @@ function rebindSectionCitations(section: Section, content: string): Section['cit
 }
 
 /** Plan minimal affected paragraphs before requesting any replacement prose. */
-async function revisionPlan(sections: Section[], reviews: ScientificReview[], instructions: string, reviewHash: string): Promise<RevisionPlan> {
+function revisionPlan(sections: Section[], reviews: ScientificReview[], reviewHash: string): RevisionPlan {
   const first = sections[0] as RevisionSection | undefined;
   if (!first) throw new Error('Cannot revise an empty manuscript');
   if (first.reviewRevisionPlan?.reviewHash === reviewHash) return first.reviewRevisionPlan;
-  const response = await getModelClient().generate(
-    'Plan targeted scientific revisions. Return only JSON {"summary":"...","ids":["existing-section-id"]}. Select only paragraphs directly needing changes for these findings, not unchanged paragraphs. Do not request new experiments or invent evidence. An unaddressable finding must remain explicitly unresolved in the summary; never claim it fixed. Do not return replacement prose.',
-    `Constraints:\n${instructions}\n\nFindings:\n${formatReviewBundle(reviews)}\n\nSections:\n${sections.map((section) => `id=${section.id} title=${section.title}\n${section.content}`).join('\n\n')}`,
-    { task: 'writing', temperature: 0, maxTokens: 6000, timeoutMs: reviewTimeout(), maxAttempts: 1, minOutputChars: 20 }
-  );
-  const parsed = parseModelObject(response) as { summary: string; ids: unknown[] };
-  if (typeof parsed.summary !== 'string' || !Array.isArray(parsed.ids)
-    || parsed.ids.some((id: unknown) => typeof id !== 'string' || !sections.some((section) => section.id === id))
-    || new Set(parsed.ids).size !== parsed.ids.length) throw new Error('Invalid targeted revision plan');
-  const plan: RevisionPlan = { reviewHash, ids: parsed.ids as string[], summary: parsed.summary };
+  const findings = reviews.flatMap((review) => review.findings);
+  const ids = [...new Set(findings.map((finding) => sectionForFinding(finding, sections)?.id)
+    .filter((id): id is string => Boolean(id)))];
+  const unresolved = findings.filter((finding) => !sectionForFinding(finding, sections)).length;
+  const plan: RevisionPlan = { reviewHash, ids,
+    summary: `Mapped ${ids.length} sections from exact reviewer quotes/headings; ${unresolved} findings remain unmapped and unresolved.` };
   first.reviewRevisionPlan = plan;
   return plan;
 }
 
 /** Bound each output to one existing paragraph so a whole-paper JSON cannot truncate. */
-async function reviseSingleSection(section: Section, sections: Section[], reviews: ScientificReview[], instructions: string, save?: () => void): Promise<string> {
-  const reviewHash = digest(JSON.stringify({ reviews, journalInstructions: instructions, revisionPolicy: 3 }));
+async function reviseSingleSection(section: Section, sections: Section[], reviews: ScientificReview[], save?: () => void): Promise<string> {
+  const reviewHash = digest(JSON.stringify({ reviews, revisionPolicy: 4 }));
   const saved = (section as RevisionSection).reviewRevisionResponse;
   if (saved?.reviewHash === reviewHash && saved.originalHash === digest(section.content)) {
     try { return parseSingleRevision(saved.raw, section.id); } catch { /* An incomplete response needs a fresh bounded request. */ }
@@ -251,13 +250,37 @@ async function reviseSingleSection(section: Section, sections: Section[], review
     ? 'Preserve every number and formula and their order exactly.'
     : 'Correct erroneous numbers and decision-rule definitions ONLY from the supplied validated experiment evidence, including explicitly supplied derived summaries. Never invent or alter source results. Keep design selection separate from held-out evaluation. If a value cannot be verified, remove the unsupported claim or explicitly leave it unresolved.';
   const response = await getModelClient().generate(
-    `Conservatively revise ONLY the specified paragraph. Return strict JSON {"summary":"...","sections":[{"id":"the-specified-id","content":"complete replacement paragraph"}]}. Return exactly one section, never the whole paper. Do not invent facts, citations, methods or results. Narrow unsupported claims instead. Preserve every citation marker and image/table token and their order exactly. ${numericPolicy} References elsewhere in the manuscript are NOT permission to add references to this paragraph. Keep ordinary prose paragraphs between 120 and 220 words; this limit does not apply to tables or figure blocks. If no safe change is justified, return the original paragraph unchanged.`,
-    `Constraints:\n${instructions}\n\nFindings:\n${formatReviewBundle(reviews)}\n\nContext (read only):\n${buildReviewManuscript(sections)}\n\nExact protected token inventory: ${JSON.stringify(protectedTokens)}\n\nONLY editable paragraph: id=${section.id}\n${section.content}`,
+    `Conservatively revise ONLY the specified paragraph. Return strict JSON {"summary":"...","sections":[{"id":"the-specified-id","content":"complete replacement paragraph"}]}. Return exactly one section, never the whole paper. Honor the already-reviewed author-approved scope. Use only the reviewer’s quoted claim and evidence; do not invent facts, citations, methods or results. Narrow unsupported claims instead. Preserve every citation marker and image/table token and their order exactly. ${numericPolicy} References elsewhere in the manuscript are NOT permission to add references to this paragraph. Keep ordinary prose paragraphs between 120 and 220 words; this limit does not apply to tables or figure blocks. If no safe change is justified, return the original paragraph unchanged.`,
+    `Reviewer findings with literal evidence quotes:\n${JSON.stringify(reviews.flatMap((review) => review.findings))}\n\nAdjacent section context (read only):\n${buildAdjacentReviewContext(section, sections)}\n\nExact protected token inventory: ${JSON.stringify(protectedTokens)}\n\nONLY editable paragraph: id=${section.id}\n${section.content}`,
     { task: 'writing', temperature: 0.1, maxTokens: 9000, timeoutMs: reviewTimeout(), maxAttempts: 1, minOutputChars: 20 }
   );
   (section as RevisionSection).reviewRevisionResponse = { reviewHash, originalHash: digest(section.content), raw: response };
   save?.();
   return parseSingleRevision(response, section.id);
+}
+
+function findingTargetsSection(finding: ScientificReviewFinding, section: Section, sections: Section[]): boolean {
+  return sectionForFinding(finding, sections)?.id === section.id;
+}
+
+function sectionForFinding(finding: ScientificReviewFinding, sections: Section[]): Section | undefined {
+  if (finding.claimQuote?.trim()) {
+    const matches = sections.filter((section) => section.content.includes(finding.claimQuote!.trim()));
+    return matches.length === 1 ? matches[0] : undefined;
+  }
+  const label = normalizeReviewSection(finding.section);
+  const matches = sections.filter((section) => [section.id, section.title].some((value) => normalizeReviewSection(value) === label));
+  return matches.length === 1 ? matches[0] : undefined;
+}
+
+function normalizeReviewSection(value: string): string {
+  return value.trim().toLocaleLowerCase().replace(/\s+/g, ' ');
+}
+
+function buildAdjacentReviewContext(section: Section, sections: Section[]): string {
+  const index = sections.findIndex((item) => item.id === section.id);
+  return sections.slice(Math.max(0, index - 1), index + 2).filter((item) => item.id !== section.id)
+    .map((item) => `## ${item.title}\n${item.content.slice(0, 240)}`).join('\n\n') || 'No adjacent section context.';
 }
 
 /** Validate the entire parsed replacement before allowing any source write. */
@@ -267,10 +290,6 @@ function parseSingleRevision(response: string, id: string): string {
     throw new Error(`Expected exactly one nonempty revision for ${id}`);
   }
   return parsed.sections[0].content.trim();
-}
-
-function formatReviewBundle(reviews: ScientificReview[]): string {
-  return reviews.map((review, index) => `Reviewer ${index + 1}\n${formatScientificReview(review)}`).join('\n');
 }
 
 function parseReview(raw: string): ScientificReview {

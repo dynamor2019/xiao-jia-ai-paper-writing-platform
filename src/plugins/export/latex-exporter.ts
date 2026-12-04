@@ -129,7 +129,10 @@ function buildBibtex(papers: Paper[], sections: Section[]): string {
       const key = `ref${idx + 1}`;
       bib += `@article{${key},\n`;
       bib += `  title = {${paper.title}},\n`;
-      bib += `  author = {${paper.authors.join(' and ')}},\n`;
+      const authors = Array.isArray(paper.authors) && paper.authors.length > 0
+        ? paper.authors.join(' and ')
+        : 'Author information missing';
+      bib += `  author = {${authors}},\n`;
       bib += `  year = {${paper.year}},\n`;
       if (paper.url) {
         bib += `  url = {${paper.url}},\n`;

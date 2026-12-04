@@ -13,7 +13,7 @@ export function literatureIdentity(paper: Paper): string {
 
 /** Count research publications only when the discovery provider supplied their type. */
 export function isResearchPublication(paper: Paper): boolean {
-  return Boolean(paper.url && paper.title.trim() && paper.authors.length && paper.year > 1900
+  return Boolean(paper.url && paper.title?.trim() && Array.isArray(paper.authors) && paper.authors.length > 0 && paper.year > 1900
     && paper.year <= new Date().getFullYear() && paper.tags?.some((tag) => ['metadata:openalex', 'metadata:crossref'].includes(tag))
     && paper.tags?.some((tag) => tag.startsWith('publication:') && RESEARCH_TYPES.has(tag.slice(12))));
 }

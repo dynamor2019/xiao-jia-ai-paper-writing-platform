@@ -24,7 +24,8 @@ export function citationClaimContext(citation: VerificationResult['citation']): 
 }
 
 /** Preserve manuscript reference identities; batch position must never rename a source. */
-async function verifyBoundBatch(state: PipelineState, citations: VerificationResult['citation'][], directory: string): Promise<VerificationResult[]> {
+async function verifyBoundBatch(state: PipelineState, citations: VerificationResult['citation'][], directory: string, retry = false): Promise<VerificationResult[]> {
+  if (retry) directory = join(directory, 'structured-retry');
   const library = state.papers.map((paper, index) => ({ marker: (paper as typeof paper & { citationLabel?: string }).citationLabel || `[${index + 1}]`, paperId: paper.id,
     title: paper.title, evidence: (state.notes.get(paper.id)?.keyFindings || paper.abstract || '').slice(0, 20000) }));
   const reviewable = citations.filter((citation) => state.papers.some((paper) => paper.id === citation.paperId));
@@ -41,7 +42,7 @@ async function verifyBoundBatch(state: PipelineState, citations: VerificationRes
       console.warn('[Citation assessment] Invalid or conflicting JSON retained in raw cache; no approval');
     }
   }
-  return citations.map((citation) => {
+  const assessments = citations.map((citation): VerificationResult => {
     const paper = state.papers.find((item) => item.id === citation.paperId);
     if (!paper) return { citation, status: 'not-found', reason: 'Reference is absent from the supplied library' };
     const index = reviewable.indexOf(citation) + 1;
@@ -52,6 +53,12 @@ async function verifyBoundBatch(state: PipelineState, citations: VerificationRes
     return { citation, paper, status: valid ? row.status as VerificationResult['status'] : 'needs-review',
       reason: valid ? row.reason as string : 'Missing or invalid assessment; no evidence approval' };
   });
+  const invalid = assessments.filter((item) => item.reason === 'Missing or invalid assessment; no evidence approval');
+  if (!retry && invalid.length) {
+    const repaired = await verifyBoundBatch(state, invalid.map((item) => item.citation), directory, true);
+    return assessments.map((item) => repaired.find((row) => row.citation === item.citation) || item);
+  }
+  return assessments;
 }
 
 /** Verify small bounded batches and reuse exact evidence-bound assessments on resume. */
@@ -78,8 +85,11 @@ export async function verifyDraftCitations(state: PipelineState, directory: stri
         papers: state.papers, notes: [...state.notes] })).digest('hex');
       const path = join(directory, `${key}.json`);
       if (existsSync(path)) {
-        results.push(...JSON.parse(readFileSync(path, 'utf8')));
-        continue;
+        const saved = JSON.parse(readFileSync(path, 'utf8')) as VerificationResult[];
+        if (!saved.some((row) => row.reason === 'Missing or invalid assessment; no evidence approval')) {
+          results.push(...saved);
+          continue;
+        }
       }
       const assessments = await verifyBoundBatch(state, citations, join(directory, 'raw'));
       writeFileSync(path, JSON.stringify(assessments, null, 2) + '\n', 'utf8');

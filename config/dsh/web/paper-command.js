@@ -1,7 +1,7 @@
 /**
  * /paper 命令 - 基于文献 PDF 自动撰写论文
  * 用法:
- *   /paper <选题>                  # 自动读取数据目录 papers/input 下的 PDF
+ *   /paper <选题>                  # 默认联网检索；本地资料须显式使用 --file 或 --dir
  *   /paper <选题> --file <路径>     # 指定单个文献文件
  *   /paper <选题> --dir <目录>      # 指定文献目录
  *   /paper <选题> --journal <期刊ID> # 按目标期刊要求写作
@@ -15,6 +15,7 @@ import { isAbsolute, join, basename, dirname, extname, relative, resolve, sep } 
 import { defineTool } from '@deepseek-ai/dsh-tools';
 import { addFeedback, findClaimEvidence, readFeedback, resolveFeedback } from './paper-feedback.js';
 import { PAPER_PHASES as WORKBENCH_PHASES, paperStages, groupPaperPhases as groupWorkbenchPhases } from './paper-phases.js';
+import { auditLiteratureEvidence } from './paper-research-evidence.mjs';
 import { sanitizeAuthorForm } from './manuscript-authors.mjs';
 
 const name = 'command-paper';
@@ -24,7 +25,6 @@ const PROJECT_DIR = resolve(process.env.DSH_PAPER_PROJECT_DIR || String.raw`__DS
 const REVIEWER_MODULE = join(PROJECT_DIR, 'scripts', 'reviewer-response-web.mjs');
 const { registerReviewerFeature } = await import(existsSync(REVIEWER_MODULE) ? pathToFileURL(REVIEWER_MODULE).href : new URL('../../../scripts/reviewer-response-web.mjs', import.meta.url).href);
 const DATA_ROOT = resolve(process.env.PAPER_DATA_ROOT || String.raw`__PAPER_DATA_ROOT__`);
-const INPUT_DIR = resolve(DATA_ROOT, process.env.PAPER_INPUT_DIR || 'papers/input');
 const OUTPUT_DIR = resolve(DATA_ROOT, process.env.OUTPUT_DIR || 'output');
 const STATE_ROOT = resolve(DATA_ROOT, process.env.PAPER_STATE_DIR || '.dsh-state');
 const RUNS_DIR = join(STATE_ROOT, 'paper-runs');
@@ -35,7 +35,7 @@ const BACKGROUND_RUNNER_SCRIPT = join(PROJECT_DIR, 'scripts', 'paper-background-
 const CLEANUP_SCRIPT = join(PROJECT_DIR, 'scripts', 'cleanup-dsh-data.mjs');
 const PANDOC_BIN = process.env.PANDOC_PATH || 'pandoc';
 const SUPPORTED_EXTS = new Set(['.pdf', '.docx', '.txt', '.md']);
-const PAPER_INPUT_HINT = '<研究领域或题目> [--focus <核心贡献>] [--scope <范围边界>] [--method <方法偏好>] [--constraints <数据约束>] [--journal <期刊ID>] [--output-dir <项目目录>]';
+const PAPER_INPUT_HINT = '<研究领域或题目> [--file <资料文件> | --dir <资料目录>] [--focus <核心贡献>] [--scope <范围边界>] [--method <方法偏好>] [--constraints <数据约束>] [--journal <期刊ID>] [--output-dir <项目目录>]';
 const JOURNALS = {
   'automation-in-construction': 'Automation in Construction',
   'advanced-engineering-informatics': 'Advanced Engineering Informatics',
@@ -267,8 +267,10 @@ function registerTargetJournalContext(ctx) {
         const url = new URL(req.url || '/dsh-paper-preview', 'http://127.0.0.1');
         const sessionId = url.searchParams.get('sessionId')?.trim();
         if (!sessionId) throw new Error('缺少 sessionId');
-        const docxPath = await resolvePreviewDocx({ id: sessionId }, url.searchParams.get('file'));
-        const body = await renderDocxPreview(docxPath);
+        const agent = { id: sessionId };
+        const body = url.searchParams.get('format') === 'markdown'
+          ? renderPaperMarkdown(agent)
+          : await renderDocxPreview(await resolvePreviewDocx(agent, url.searchParams.get('file')));
         res.writeHead(200, {
           'content-type': 'text/html; charset=utf-8',
           'cache-control': 'no-store',
@@ -335,9 +337,8 @@ function activeProjectId(agent) {
 }
 
 async function prepareProjectInput(outputDir, filePath, dirPath) {
-  const sourceDir = dirPath || INPUT_DIR;
-  const sourceFiles = filePath ? [filePath] : existsSync(sourceDir)
-    ? (await readdir(sourceDir, { withFileTypes: true })).filter((entry) => entry.isFile() && SUPPORTED_EXTS.has(extname(entry.name).toLowerCase())).map((entry) => join(sourceDir, entry.name))
+  const sourceFiles = filePath ? [filePath] : dirPath && existsSync(dirPath)
+    ? (await readdir(dirPath, { withFileTypes: true })).filter((entry) => entry.isFile() && SUPPORTED_EXTS.has(extname(entry.name).toLowerCase())).map((entry) => join(dirPath, entry.name))
     : [];
   const inputDir = join(outputDir, 'input');
   if (sourceFiles.length > 0) await ensureDir(inputDir);
@@ -380,6 +381,15 @@ async function listOutputArtifacts(baseDir) {
 function isInsideDir(childPath, parentDir) {
   const rel = relative(resolve(parentDir), resolve(childPath));
   return rel === '' || (!rel.startsWith('..') && !isAbsolute(rel));
+}
+
+/** Preview only the current project's fixed working draft, as inert text. */
+function renderPaperMarkdown(agent) {
+  const root = activePaperDir(agent);
+  if (!root) throw new Error('本对话尚未建立论文项目。');
+  const path = realpathSync(join(root, 'final', 'paper-full.md'));
+  if (!isInsideDir(path, realpathSync(root))) throw new Error('稿件不在当前论文目录内。');
+  return renderPreviewShell('Markdown 稿件', '<pre style="white-space:pre-wrap;overflow-wrap:anywhere">' + escapeHtml(readFileSync(path, 'utf8')) + '</pre>');
 }
 
 async function resolvePreviewDocx(agent, requestedFile) {
@@ -777,6 +787,8 @@ function validateApprovalStage(outputDir, pipeline, stage, approvalMode = 'all')
     return '';
   }
   if (stage === 'submission-readiness') {
+    const evidence = auditLiteratureEvidence(outputDir, pipeline?.metadata?.resultsFile);
+    if (!evidence.passed) return evidence.detail;
     const manifestPath = join(outputDir, 'milestones', 'submission-manifest.md');
     if (!existsSync(manifestPath)) return '缺少投稿清单，不能确认投稿阶段。';
     const manifest = readFileSync(manifestPath, 'utf8');
@@ -972,23 +984,40 @@ async function workbenchSnapshot(agent) {
       : qualityReports.some((row, index) => /paper-quality-report/i.test(row.file) && /\bPASS\b|Verdict:\s*pass/i.test(qualityTexts[index])) ? 'PASS' : '需复核';
   const manuscript = findManuscriptArtifact(deliverables);
   const currentReview = currentManuscriptReview(manuscript, artifacts);
-  const word = manuscript && deliverables.find((row) => row.path === manuscript.path.replace(/\.md$/i, '.docx'));
   const workspace = readWorkspaceState(agent);
   const pipeline = readPipelineState(baseDir);
-  const manuscriptPrepared = Boolean(manuscript && word
-    && pipeline?.metadata?.workflow?.tasks?.['manuscript-completion']?.status === 'complete'
-    && pipeline?.metadata?.workflow?.tasks?.export?.status === 'complete');
+  const evidence = auditLiteratureEvidence(baseDir, pipeline?.metadata?.resultsFile || state.resultsFile);
+  const workingMarkdown = join(baseDir, 'final', 'paper-full.md');
+  const hasMarkdown = existsSync(workingMarkdown);
+  const reviewed = evidence.passed && hasMarkdown && pipeline?.metadata?.reviewedMarkdownSha256
+    === createHash('sha256').update(readFileSync(workingMarkdown)).digest('hex');
+  const word = reviewed && deliverables.find((row) => row.path === join(baseDir, 'final', pipeline?.metadata?.acceptedDocxFile || ''));
+  const manuscriptPrepared = hasMarkdown || Boolean(manuscript && currentReview);
   const openFeedback = readFeedback(baseDir).filter((item) => item.status === 'open').length;
   const runStatus = running ? 'running' : state.status;
-  const pipelineStage = pipeline?.stage || (WORKBENCH_STAGE_LABELS.some(([id]) => id === state.stage) ? state.stage : 'project-intake');
+  const recordedStage = pipeline?.stage || (WORKBENCH_STAGE_LABELS.some(([id]) => id === state.stage) ? state.stage : 'project-intake');
+  const evidenceBlocked = !evidence.passed && WORKBENCH_STAGE_LABELS.findIndex(([id]) => id === recordedStage)
+    >= WORKBENCH_STAGE_LABELS.findIndex(([id]) => id === 'data-validation');
+  const pipelineStage = evidenceBlocked ? 'data-validation' : recordedStage;
   const currentIndex = Math.max(0, WORKBENCH_STAGE_LABELS.findIndex(([id]) => id === pipelineStage));
   const stages = WORKBENCH_STAGE_LABELS.map(([id, label], index) => {
+    if (evidence.applies && id === 'experiment-execution') label = '文献证据准备';
+    if (evidence.applies && id === 'data-validation') label = '文献证据验收';
+    if (evidenceBlocked && id === 'data-validation') {
+      const working = running && recordedStage === id && pipeline?.metadata?.currentWork?.stage === id;
+      return { id, label, status: working ? 'active' : 'degraded', passed: false,
+        detail: working ? pipeline.metadata.currentWork.detail : evidence.detail };
+    }
+    if (evidenceBlocked && ['results-writing', 'export', 'submission-readiness'].includes(id)) {
+      return { id, label, status: 'pending', passed: false, detail: '待研究证据通过验收' };
+    }
     const tasks = pipeline?.metadata?.workflow?.tasks;
     if (tasks) {
       const task = tasks[id];
-      const recordedStatus = { complete: 'complete', running: 'active', waiting: 'active', degraded: 'degraded', failed: 'error' }[task?.status] || 'pending';
+      const recordedStatus = { complete: 'complete', running: 'active', waiting: id === pipelineStage ? 'waiting' : 'degraded', degraded: 'degraded', failed: 'error' }[task?.status] || 'pending';
       const status = id === pipelineStage && runStatus === 'failed' && !['complete', 'degraded'].includes(recordedStatus) ? 'error' : recordedStatus;
-      return { id, label, passed: status === 'complete', status, detail: task?.error || '' };
+      const detail = status === 'active' && pipeline.metadata?.currentWork?.stage === id ? pipeline.metadata.currentWork.detail : task?.error;
+      return { id, label, passed: status === 'complete', status, detail: detail || '' };
     }
     let status = index < currentIndex ? 'complete' : 'pending';
     if (runStatus === 'completed') status = 'complete';
@@ -997,6 +1026,7 @@ async function workbenchSnapshot(agent) {
     return { id, label, passed: status === 'complete', status };
   });
   const phases = groupWorkbenchPhases(stages);
+  const currentPhase = WORKBENCH_PHASES.find(([, , ids]) => ids.includes(pipelineStage));
   if (manuscriptPrepared && !running) {
     for (const phase of phases) {
       if (!['writing', 'gates'].includes(phase.id)) continue;
@@ -1009,15 +1039,15 @@ async function workbenchSnapshot(agent) {
       phase.status = 'degraded';
       phase.passed = false;
       phase.detail = phase.id === 'writing'
-        ? '正文与 Word 已生成；历史检索未重跑，不代表稿件写作失败。引用在独立核验阶段处理。'
+        ? '正文与 Markdown 稿件已生成；历史检索未重跑，不代表稿件写作失败。引用在独立核验阶段处理。'
         : '当前稿件的引用与科学复核待执行；尚未核验不代表已发现论文错误。';
     }
   }
-  if (manuscriptPrepared && !running && currentReview) {
+  if (evidence.passed && manuscriptPrepared && !running && currentReview) {
     const writing = phases.find((phase) => phase.id === 'writing');
     const gates = phases.find((phase) => phase.id === 'gates');
     if (currentReview.status === 'clear') {
-      Object.assign(writing, { status: 'complete', passed: true, detail: '当前稿件及 Word 已生成，已通过内容绑定的双路科学复审。' });
+      Object.assign(writing, { status: 'complete', passed: true, detail: '当前 Markdown 稿件已生成，已通过内容绑定的双路科学复审。' });
       Object.assign(gates, { status: currentReview.citationSupportClear ? 'complete' : 'degraded', passed: currentReview.citationSupportClear,
         detail: currentReview.citationSupportClear ? `双路科学复审及${currentReview.citationCount}处引用支撑核验通过；作者签字和来源权限仍属于投稿前待办。`
           : '双路科学复审通过；DOI题名与年份已核对。逐句引用支撑和投稿权限仍需独立核验。' });
@@ -1030,7 +1060,15 @@ async function workbenchSnapshot(agent) {
   const completed = phases.filter((phase) => phase.passed).length;
   return {
     project: true,
+    researchEvidenceBlock: evidenceBlocked ? evidence.detail : '',
     manuscriptPrepared,
+    manuscriptStatus: evidenceBlocked && hasMarkdown ? '可读草稿 · 研究证据待补' : word ? 'DOCX 已验收' : reviewed ? 'Markdown 已定稿' : hasMarkdown ? '可读草稿 · 待质量核验' : '',
+    canRetryDocx: Boolean(reviewed && !word && !running),
+    canResumeGate: !running && state.status === 'awaiting-confirmation' && hasPendingManuscriptChanges(baseDir, pipeline),
+    currentTask: stages.find((task) => task.id === pipelineStage),
+    currentPhase: currentPhase?.[1],
+    currentPhaseTasks: stages.filter((task) => currentPhase?.[2].includes(task.id)),
+    markdownPreviewUrl: existsSync(workingMarkdown) ? `/dsh-paper-preview?sessionId=${encodeURIComponent(agent?.id || '')}&format=markdown` : '',
     currentReview,
     recordedStages: stages,
     topic: workspace?.topic || state.topic,
@@ -1059,6 +1097,21 @@ async function workbenchSnapshot(agent) {
   };
 }
 
+/** Recheck a changed draft only when it is waiting at a blocked submission gate. */
+function hasPendingManuscriptChanges(root, checkpoint) {
+  if (!root || checkpoint?.stage !== 'submission-readiness' || !checkpoint.sections?.length) return false;
+  try {
+    const manifest = join(root, 'milestones', 'submission-manifest.md');
+    const report = readFileSync(manifest, 'utf8');
+    if (!/^(?:Status|Submission status):\s*BLOCKED\b/im.test(report)) return false;
+    const reviewed = report.match(/^Checkpoint evidence SHA256:\s*([a-f0-9]{64})\s*$/im)?.[1];
+    if (reviewed) return reviewed !== createHash('sha256').update(JSON.stringify([checkpoint.sections, checkpoint.papers])).digest('hex');
+    const previous = report.match(/^Checkpoint manuscript SHA256:\s*([a-f0-9]{64})\s*$/im)?.[1];
+    if (previous) return previous !== createHash('sha256').update(JSON.stringify(checkpoint.sections)).digest('hex');
+    return statSync(join(root, '.dsh-state', 'paper-pipeline-state.json')).mtimeMs > statSync(manifest).mtimeMs + 1000;
+  } catch { return false; }
+}
+
 function artifactPassed(path) {
   if (!existsSync(path)) return false;
   const content = readFileSync(path, 'utf8');
@@ -1068,6 +1121,8 @@ function artifactPassed(path) {
 async function submissionText(agent) {
   const baseDir = activePaperDir(agent);
   if (!baseDir) return 'SUBMISSION BLOCKED\r\n- 尚未建立本对话的论文项目。';
+  const evidence = auditLiteratureEvidence(baseDir, readPipelineState(baseDir)?.metadata?.resultsFile);
+  if (!evidence.passed) return `SUBMISSION BLOCKED\r\n- ${evidence.detail}`;
   const artifacts = await listOutputArtifacts(baseDir);
   const latestMarkdown = findManuscriptArtifact(artifacts);
   const latestDocx = latestMarkdown && artifacts.find((row) => row.path === latestMarkdown.path.replace(/\.md$/i, '.docx'));
@@ -1324,6 +1379,16 @@ function apply(ctx) {
     handler: async (invocation) => {
       const targets = await resolveValidationTargets(invocation.rawInput?.trim(), invocation.agent);
       if (targets.error) return { kind: 'error', text: targets.error };
+      const activeDir = activePaperDir(invocation.agent);
+      if (activeDir && isInsideDir(targets.markdown, activeDir)) {
+        const evidence = auditLiteratureEvidence(activeDir, readPipelineState(activeDir)?.metadata?.resultsFile);
+        if (!evidence.passed) return { kind: 'error', text: evidence.detail };
+        const manifestPath = join(activeDir, 'milestones', 'submission-manifest.md');
+        const manifest = existsSync(manifestPath) ? readFileSync(manifestPath, 'utf8') : '';
+        if (!/Status:\s*READY FOR AUTHOR CONFIRMATION/i.test(manifest)) {
+          return { kind: 'error', text: '终稿门禁尚未通过，当前只保留 Markdown；完成文献、引用、质量和跨模型评审后才可导出 DOCX。' };
+        }
+      }
       const output = targets.docx || targets.markdown.replace(/\.md$/i, '.docx');
       const result = await runNodeScript(WORD_SCRIPT, [targets.markdown, output]);
       return { kind: result.code === 0 ? 'success' : 'error', text: result.output || `Word 文档: ${output}` };
@@ -1468,6 +1533,17 @@ function apply(ctx) {
 
       const run = readRunState(invocation.agent);
       if (run?.status === 'awaiting-confirmation') {
+        const checkpoint = readPipelineState(run.outputDir);
+        if (hasPendingManuscriptChanges(run.outputDir, checkpoint) && !activeProjectPid(run.outputDir)) {
+          saveRunState(invocation.agent, { ...run, repairStage: 'citation-verification' });
+          startPipeline(ctx, run.topic, run.inputDir, run.journalId, run.experimentCommand, run.resultsFile, run.outputDir, invocation.agent, resolveApprovalMode(run.approvalMode), run.researchDirection);
+          return { kind: 'success', text: '发现稿件在上次投稿核验后有更新，已从引用核验重新检查当前稿件。' };
+        }
+        if (checkpoint?.stage === 'submission-readiness' && checkpoint.metadata?.reviewedMarkdownSha256
+          && !checkpoint.metadata?.acceptedDocxFile && !activeProjectPid(run.outputDir)) {
+          startPipeline(ctx, run.topic, run.inputDir, run.journalId, run.experimentCommand, run.resultsFile, run.outputDir, invocation.agent, resolveApprovalMode(run.approvalMode), run.researchDirection);
+          return { kind: 'success', text: '已恢复 DOCX 导出，将沿用已审查的 Markdown。' };
+        }
         return { kind: 'error', text: '流水线正在等待你确认当前阶段产物，请使用 /paper-confirm。' };
       }
       const pipelineRunning = run?.status === 'running' && processIsRunning(run.pid);
@@ -1608,7 +1684,7 @@ function apply(ctx) {
           '关键阶段:',
           '  联网选题 → 研究方案',
           `  文献与前言 → 实验运行与数据验收 → 方法、结果和讨论`,
-          '  两轮跨模型专家评审 → 期刊格式 → 导出与投稿包',
+      '  两轮跨模型专家评审 → Markdown 终稿校验 → 通过后生成 DOCX 投稿包',
           '',
           '联网选题完成后，工作台会等待你确认最终研究问题；确认后自动完成其余阶段。',
         ].join('\r\n');

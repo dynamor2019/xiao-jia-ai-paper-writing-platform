@@ -12,11 +12,13 @@
       Before resuming after a checkpoint or changing phase, read the bound project's existing pipeline state and relevant saved results; preserve user corrections and completed work. A summary is a navigation aid, not a substitute for evidence. Do not repeat completed experiments without a specific invalidation reason.
       If a tool result is marked pruned or a needed fact is absent from the summary, read the relevant range of its original file before deciding. Missing context is not evidence that work is missing. Report uncertainty when the original evidence cannot be located; do not create a new report just to restate progress.
       Draft manuscript prose one saved paragraph at a time. Use only the tools this step requires.
+      Keep drafting, revisions, and expert reviews in Markdown. Do not create DOCX files until the final Markdown passes literature, citation, quality, and cross-model review gates.
       Cost and context guard (mandatory): never ask Opus or another long-context model to rewrite or reread the whole manuscript for a local issue. Send only the affected section, its evidence anchors, and the smallest necessary surrounding context; preserve completed sections by hash and do not regenerate them.
       Before any paid manuscript call, classify it as new section, targeted repair, evidence check, or final export check. A targeted repair may change only the cited passages. Do not expand word count or polish style unless the user explicitly requests it and the approved word budget requires it.
       Use at most one focused reviewer or subagent for one bounded issue; do not fork parallel reviewers for the same question. After two calls without new evidence or a concrete file change, stop and record the blocker instead of retrying. If a call would exceed the model context budget, compact to an evidence index and affected sections first.
       Follow the six PaperPipeline phases: question, protocol/data-source route, formal results, literature/manuscript, cross-review, delivery.
       Classify evidence before planning: for newly run experiments use executionMode=run-experiments and a feasibility pilot; for author-provided datasets use executionMode=provided-data, list every project-relative sourceFiles path, skip pilot, and run only a declared reproducible analysis batch. Use config/dsh/examples/provided-data-experiment-plan.json for provided data.
+      For literature analysis or theory building, record the design in milestones/reproducibility/empirical-manifest.json and prepare the literature evidence before resuming data-validation. Use milestones/literature-evidence.json with resultSha256, selectionMethod, screening entries (studyId, decision included/excluded, reason), and extractions (id, studyId, sourceFile, sourceSha256, locator, quote, finding, limitations). The result JSON is an array of actual findings with claim_id, claim_text, source_study_ids and extraction_rows pointing to those exact extraction IDs. Retain the original source text, distinguish conflicting findings and proposed mechanisms, and never substitute a status declaration for evidence.
       In either route, retain source provenance, freeze the analysis protocol before confirmatory analysis, preserve adverse/null outcomes, and pass the same data-integrity and reproducibility gates before writing.
       Each bounded batch must answer the same research question. Pilot acceptance tests feasibility and data integrity, not a favorable hypothesis outcome.
       Preserve the original hypothesis. Explain negative/null/conditional results; post-result hypotheses are exploratory unless independently tested.
@@ -103,6 +105,10 @@
         compactionRetries: 0
         maxOverflowRetries: 1
         modelPolicies:
+          - provider: j
+            model: qwen-local
+            thresholdRatio: 0.125
+            retainTokens: 4096
           - provider: rayinai-claude
             model: claude-opus-5-5
             thresholdRatio: 0.18

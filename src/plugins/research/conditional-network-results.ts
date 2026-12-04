@@ -107,3 +107,28 @@ export function conditionalNetworkEvidence(value: RecordValue): string {
       [name, { selected: entry.selected ?? null, objective: entry.objective ?? null }])),
     selected_candidate_all_scenarios: chosenRows, ...regretEvidence(records, selected), field_validation: false });
 }
+
+/** Keep only result fields needed by the active manuscript section. */
+export function scopeConditionalNetworkEvidence(evidence: string, sectionTitle: string): string {
+  const payloadStart = evidence.indexOf('\n{');
+  if (payloadStart < 0) return evidence;
+  const payload = JSON.parse(evidence.slice(payloadStart + 1)) as RecordValue;
+  if (!isConditionalNetwork(payload)) return evidence;
+
+  const title = sectionTitle.toLowerCase();
+  const baseKeys = ['artifact_type', 'data_origin', 'model_id', 'system_name', 'source_roles', 'sourceHashes',
+    'codeHashes', 'terminal_count', 'source_terminal_total_m3_s', 'assumed_pressure_root_ifc_id',
+    'model_assumptions', 'generated_component_parameter_count', 'disclosure', 'candidate_count',
+    'scenario_count', 'design_scenario_count', 'held_out_scenario_count', 'record_count',
+    'scenario_status_counts', 'field_validation'];
+  const resultKeys = ['selections', 'selected_candidate_all_scenarios', 'selected_candidate_regret_summary',
+    'scenario_best_feasible_objective_kgco2e', 'regret_scope'];
+  const discussionKeys = ['selections', 'selected_candidate_regret_summary',
+    'scenario_best_feasible_objective_kgco2e', 'regret_scope'];
+  const keys = /method|data|实验|方法|材料/.test(title) ? baseKeys
+    : /result|finding|evaluation|performance|结果|发现|评估|性能/.test(title) ? [...baseKeys, ...resultKeys]
+      : /discussion|conclusion|limitation|讨论|结论|局限/.test(title) ? [...baseKeys, ...discussionKeys]
+        : ['artifact_type', 'data_origin', 'system_name', 'terminal_count', 'candidate_count', 'scenario_count', 'disclosure'];
+  const scoped = Object.fromEntries(keys.filter((key) => key in payload).map((key) => [key, payload[key]]));
+  return `${evidence.slice(0, payloadStart + 1)}${JSON.stringify(scoped)}`;
+}

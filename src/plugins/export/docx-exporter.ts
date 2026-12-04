@@ -26,6 +26,7 @@ export interface ExportOptions {
   projectDir?: string;
   figureDir?: string;
   tableDir?: string;
+  reviewedMarkdown?: string;
 }
 
 /**
@@ -43,7 +44,7 @@ export async function exportToDocx(
     await mkdir(outputDir, { recursive: true });
 
     // 生成 Markdown 内容
-    const markdown = await buildSubmissionMarkdown(sections, papers, options, outputDir);
+    const markdown = options.reviewedMarkdown ?? await buildSubmissionMarkdown(sections, papers, options, outputDir);
 
     const mdPath = join(outputDir, `${sanitizeFilename(options.title)}.md`);
     const docxPath = join(outputDir, `${sanitizeFilename(options.title)}.docx`);
@@ -90,7 +91,7 @@ function resolvePandocPath(): string {
   return 'pandoc';
 }
 
-async function buildSubmissionMarkdown(
+export async function buildSubmissionMarkdown(
   sections: Section[],
   papers: Paper[],
   options: ExportOptions,
@@ -321,7 +322,9 @@ function escapeRegExp(value: string): string {
 
 /** 格式化参考文献 */
 function formatReference(paper: Paper, style?: string): string {
-  const authors = paper.authors.join(', ');
+  const authors = Array.isArray(paper.authors) && paper.authors.length > 0
+    ? paper.authors.join(', ')
+    : '[作者信息缺失]';
   switch (style) {
     case 'APA':
       return `${authors} (${paper.year}). ${paper.title}.`;

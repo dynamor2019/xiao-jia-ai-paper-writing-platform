@@ -20,6 +20,8 @@ import { pathToFileURL } from 'node:url';
 
 import { createInitialState } from '../config/dsh.config.js';
 import { PAPER_PHASES, paperStages, phaseForStage } from '../../config/dsh/web/paper-phases.js';
+import { auditLiteratureEvidence, canPrepareAbstractSynthesis, isLiteratureStudy } from '../../config/dsh/web/paper-research-evidence.mjs';
+import { prepareLiteratureSynthesis } from './literature-synthesis.js';
 import { beginTask, finishTask, canDegradeTask, assertRecoverableContentFailure, resolveTaskMarkers, type ProgressState } from './phase-progress.js';
 import { resultInterpretationInstructions } from './result-interpretation.js';
 import { maintainPipelineArtifacts } from './artifact-inventory.js';
@@ -31,7 +33,7 @@ import { polishWithCheckpoints } from './polish-checkpoint.js';
 import { runQualityReviewRounds } from './quality-review-progress.js';
 import { finalReviewFeedbackStarted, runFinalReviewFeedback } from './final-review-feedback.js';
 import { assertPrimaryExperimentScope, researchInputInstructions } from './research-input-policy.js';
-import { conditionalNetworkEvidence, isConditionalNetwork } from '../plugins/research/conditional-network-results.js';
+import { conditionalNetworkEvidence, isConditionalNetwork, scopeConditionalNetworkEvidence } from '../plugins/research/conditional-network-results.js';
 import { integrateExperiment, integratedEvidence, integratedProtocol, type ExperimentIntegration } from './experiment-integration.js';
 import { reconcileWritingStages, writingTasks } from './writing-stage-scope.js';
 import { literatureRecencyStats, MIN_RECENT_REFERENCE_SHARE } from '../lib/literature-balance.js';
@@ -54,8 +56,8 @@ import { outlineSections } from './outline-sections.js';
 import { buildAuthorReviewSections } from './review-draft.js';
 import { checkPlagiarism } from '../plugins/verification/plagiarism-checker.js';
 import { formatPaperQualityReport, validateDocxFile, validateMarkdownPaper } from '../plugins/verification/paper-quality-validator.js';
-import { formatCrossReviewRounds, formatScientificReview, manuscriptReviewBlocked, reviseSectionsFromReviews } from '../plugins/verification/scientific-quality-reviewer.js';
-import { exportToDocx } from '../plugins/export/docx-exporter.js';
+import { formatCrossReviewRounds, formatScientificReview, manuscriptReviewBlocked, manuscriptRevisionReview, reviseSectionsFromReviews } from '../plugins/verification/scientific-quality-reviewer.js';
+import { buildMarkdown, buildSubmissionMarkdown, exportToDocx } from '../plugins/export/docx-exporter.js';
 import { exportToLatex } from '../plugins/export/latex-exporter.js';
 import { readFeedback } from '../../config/dsh/web/paper-feedback.js';
 import { adoptCanonicalDraft, canonicalScope, renderCanonicalMarkdown, syncCanonicalDraft } from './canonical-draft.js';
@@ -63,7 +65,7 @@ import { renderAuthorBlock } from '../../config/dsh/web/manuscript-authors.mjs';
 import { reviewWithAdjudication } from './scientific-review-gate.js';
 import { deliveryReviewEvidence } from './delivery-review-evidence.js';
 import { auditLiteratureCompleteness, formatLiteratureCompleteness } from './literature-completeness.js';
-import { assertLiteratureRevisionIntegrity, authorizeLiteratureBillingResume, prepareLiteratureRevision, prepareResultLiterature, requestLiteratureRevision, runLiteratureRevision, type LiteratureRevisionState } from './literature-revision.js';
+import { assertLiteratureRevisionIntegrity, authorizeLiteratureBillingResume, literatureSections, prepareLiteratureRevision, prepareResultLiterature, requestLiteratureRevision, runLiteratureRevision, type LiteratureRevisionState } from './literature-revision.js';
 
 const STATE_FILE = 'paper-pipeline-state.json';
 const LOCK_FILE = 'paper-pipeline.lock.json';
@@ -338,15 +340,22 @@ export class PaperPipeline {
       const discovery = JSON.parse(readFileSync(discoveryPath, 'utf8')) as { selected?: { method?: string } };
       selectedMethod = discovery.selected?.method || '';
     }
-    const text = [
-      this.state.topic,
-      this.state.metadata.originalTopic,
-      this.state.metadata.researchDirection?.focus,
+    const manifestPath = join(this.milestoneDir, 'reproducibility', 'empirical-manifest.json');
+    if (existsSync(manifestPath)) {
+      try {
+        const manifest = JSON.parse(readFileSync(manifestPath, 'utf8')) as { design?: string };
+        if (/^(?:literature-analysis|literature-review|systematic-review|scoping-review|theoretical|conceptual)$/i
+          .test(String(manifest.design || '').trim())) return false;
+      } catch {
+        // Use the selected method when the manifest cannot classify the design.
+      }
+    }
+    const methodText = [
       this.state.metadata.researchDirection?.method,
       this.state.metadata.researchDirection?.constraints,
       selectedMethod,
     ].filter(Boolean).join('\n');
-    return /\b(?:did|iv|rdd?|rct|dml|causal|econometric|empirical|regression|panel|instrumental|event study)\b|因果|计量|实证|回归|面板|工具变量|双重差分|断点|随机实验/i.test(text);
+    return /\b(?:did|iv|rdd?|rct|dml|causal|econometric|regression|panel|instrumental|event study|survey|experiment|questionnaire|interview|case study|simulation|computational|quantitative|cross-sectional|longitudinal)\b|因果识别|计量|实证分析|实证检验|回归|面板|工具变量|双重差分|断点|随机实验|随机对照|问卷|调查|访谈|数据集|计算实验|仿真/i.test(methodText);
   }
 
   /** 运行完整工作流 */
@@ -357,13 +366,15 @@ export class PaperPipeline {
       await this.loadValidatedResultEvidence();
       const sections = buildAuthorReviewSections(outlineSections(this.state.sections, this.state.outline), this.state.stage);
       const outputDir = join(this.outputDir, 'review-draft');
-      const result = await exportToDocx(sections, this.state.papers, {
+      const markdown = buildMarkdown(sections, this.state.papers, {
         title: 'AUTHOR REVIEW DRAFT - NOT VALIDATED - ' + this.state.topic,
-        outputDir, projectDir: this.outputDir, citationStyle: 'GB-T-7714',
+        citationStyle: 'GB-T-7714',
       });
-      if (!result.success || !result.data) throw new Error(result.error || 'Author review draft export failed');
+      const markdownPath = join(outputDir, 'author-review-draft.md');
+      await mkdir(outputDir, { recursive: true });
+      await writeFile(markdownPath, markdown, 'utf8');
       await writeFile(join(outputDir, 'review-status.md'), sections[0].content + '\n', 'utf8');
-      return result.data.filePath;
+      return markdownPath;
     } finally {
       releaseLock();
     }
@@ -440,8 +451,18 @@ export class PaperPipeline {
   async run(): Promise<PipelineState> {
     const releaseLock = this.acquireProjectLock();
     try {
+      const phase = Math.max(PIPELINE_STAGES.indexOf(this.state.stage), this.repairStage ? PIPELINE_STAGES.indexOf(this.repairStage) : -1);
+      const evidencePhase = PIPELINE_STAGES.indexOf('data-validation');
+      if (phase > evidencePhase && !auditLiteratureEvidence(this.outputDir, this.state.metadata.resultsFile).passed) {
+        this.state.stage = 'data-validation';
+        delete this.state.metadata.awaitingApproval;
+        delete this.state.metadata.reviewedMarkdownSha256;
+        delete this.state.metadata.acceptedDocxFile;
+        this.repairStage = undefined;
+        this.saveState();
+      }
       if (this.repairStage) {
-        if (!['citation-verification', 'polishing', 'quality-validation', 'formatting'].includes(this.repairStage)
+        if (!['citation-verification', 'polishing', 'quality-validation', 'formatting', 'export'].includes(this.repairStage)
           || !this.state.sections.length) throw new Error('Only an existing manuscript gate may be repaired');
         this.state.stage = this.repairStage;
         delete this.state.metadata.awaitingApproval;
@@ -454,6 +475,11 @@ export class PaperPipeline {
         this.saveState();
       }
       if (!this.resolveOpenWorkChain()) return this.state;
+      if (this.state.stage === 'submission-readiness' && this.state.metadata.reviewedMarkdownSha256
+        && !this.state.metadata.acceptedDocxFile && this.state.metadata.awaitingApproval) {
+        this.state.stage = 'export';
+        delete this.state.metadata.awaitingApproval;
+      }
       const revision = (this.state as LiteratureRevisionState).literatureRevision;
       if (revision && !['completed', 'marked'].includes(revision.status)
         && PIPELINE_STAGES.indexOf(this.state.stage) > PIPELINE_STAGES.indexOf('literature-search')) {
@@ -489,6 +515,7 @@ export class PaperPipeline {
     for (let i = startIndex; i < stages.length; i++) {
       const stage = stages[i];
       this.state.stage = stage;
+      if (this.state.metadata.currentWork?.stage !== stage) delete this.state.metadata.currentWork;
       this.state.metadata.currentStageStartTime = new Date().toISOString();
 
       console.log(`\n${'='.repeat(60)}`);
@@ -665,7 +692,8 @@ export class PaperPipeline {
         if (this.state.outline && !flattenOutline(this.state.outline.nodes).some((node) => /abstract|摘要/i.test(node.title))) {
           this.state.outline.nodes.unshift({ id: 'abstract', level: 1, title: 'Abstract', estimatedWords: 250, supportingPapers: [] });
         }
-        await this.stageSectionWriting('摘要、结论及其余章节', true);
+        await this.stageSectionWriting('结论及其余章节', true);
+        await this.saveReadableDraft();
         reconcileWritingStages(this.state);
         break;
       case 'citation-verification':
@@ -739,7 +767,8 @@ export class PaperPipeline {
   // ===== 阶段 2: 文献检索 =====
   private async stageLiteratureSearch(): Promise<void> {
     const evidence = await this.loadValidatedResultEvidence();
-    const options = { instructions: await this.scientificReviewInstructions(), evidence, save: () => this.saveState() };
+    const options = { instructions: await this.scientificReviewInstructions(), evidence, save: () => this.saveState(),
+      progress: (detail: string) => this.reportWork(detail) };
     const revision = (this.state as LiteratureRevisionState).literatureRevision;
     if (revision) {
       if (revision.status === 'marked') return;
@@ -764,6 +793,11 @@ export class PaperPipeline {
           preparing = false;
         }
       }
+      return;
+    }
+    if (this.state.sections.length && auditLiteratureCompleteness(this.state).passed
+      && auditLiteratureEvidence(this.outputDir, this.state.metadata.resultsFile).applies) {
+      console.log('已有稿件的相关文献覆盖达标，复用当前文献库；引用核验仍逐条执行。');
       return;
     }
     // 如果指定了本地目录，从本地读取文献
@@ -808,7 +842,6 @@ export class PaperPipeline {
       if (localPapers.length === 0) throw new Error('本地文献全部解析失败，不能进入后续写作');
       this.state.papers = mergePapersById([...localPapers, ...this.state.papers]);
       console.log(`成功加载 ${localPapers.length} 篇本地文献，并保留联网选题证据文献 ${this.state.papers.length - localPapers.length} 篇`);
-      return;
     }
 
     console.log('根据已验收结果定向检索正式写作所需文献，不改变冻结方案或实验结果。');
@@ -839,14 +872,21 @@ export class PaperPipeline {
       return;
     }
     const route = getRoute('summary');
-    console.log(`正在精读 ${this.state.papers.length} 篇文献...`);
+    const literatureStudy = isLiteratureStudy(this.outputDir, this.state.metadata.resultsFile);
+    const relevantIds = new Set(this.state.sections.flatMap((section) => section.citations.map((citation) => citation.paperId)));
+    const library = literatureStudy && this.state.sections.length
+      ? this.state.papers.filter((paper) => relevantIds.has(paper.id) || paper.tags?.some((tag) => tag.startsWith('metadata:')))
+      : this.state.papers;
+    const missing = library.filter((paper) => !this.state.notes.has(paper.id));
+    console.log(`待精读 ${missing.length} 篇，复用 ${library.length - missing.length} 篇已有笔记。`);
     console.log(`[模型] ${route.provider.toUpperCase()} / ${route.model}`);
     console.log('（每篇文献需要调用模型生成结构化笔记，文献较长时可能需要几分钟）');
 
     const fullTexts = await this.loadFullTexts();
 
     // 批量生成笔记（并发2，降低中转站限流概率）
-    const notes = await batchSummarizePapers(this.state.papers, fullTexts, 2);
+    const freshNotes = await batchSummarizePapers(missing, fullTexts, 2);
+    const notes = new Map([...this.state.notes, ...freshNotes]);
     this.state.notes = notes;
 
     console.log(`完成 ${notes.size} 篇文献的结构化笔记`);
@@ -856,7 +896,8 @@ export class PaperPipeline {
     const notesPath = join(this.stateDir, 'literature-notes.json');
     const notesObj = Object.fromEntries(notes);
     await writeFile(notesPath, JSON.stringify(notesObj, null, 2), 'utf-8');
-    const evidenceRows = [...notes.entries()].flatMap(([paperId, note], index) =>
+    const activeIds = new Set(library.map((paper) => paper.id));
+    const evidenceRows = [...notes.entries()].filter(([id]) => activeIds.has(id)).flatMap(([paperId, note], index) =>
       (note.citablePoints || []).slice(0, 3).map((claim, claimIndex) => `| C${index + 1}.${claimIndex + 1} | ${claim.replace(/\|/g, '\\|')} | ${paperId} | 文献笔记 | 中 | 待与实验结果交叉核验 | VERIFIED-SOURCE |`)
     );
     const matrix = ['# Claim-Evidence Matrix', '', '| ID | 核心主张 | 证据来源 | 数据/结果位置 | 证据强度 | 冲突或缺口 | 状态 |', '|---|---|---|---|---|---|---|', ...evidenceRows].join('\n');
@@ -866,6 +907,17 @@ export class PaperPipeline {
   // ===== 研究方案冻结 =====
   private async stageProtocolDesign(): Promise<void> {
     const protocol = integratedProtocol(this.state) || join(this.milestoneDir, 'analysis-plan.md');
+    if (isLiteratureStudy(this.outputDir, this.state.metadata.resultsFile)) {
+      if (!existsSync(protocol)) {
+        const question = this.loadSelectedTopic()?.researchQuestion || this.state.topic;
+        const scope = canPrepareAbstractSynthesis(this.outputDir)
+          ? '限定为公开摘要的叙述性综合，记录实际检索式、逐篇筛选理由、原文摘录、相反证据和局限。'
+          : '按冻结的综述方法保存检索、去重、全文筛选和提取记录；只有摘要不足以替代全文。';
+        await writeFile(protocol, `# Frozen Research Protocol\n\n研究问题：${question}\n\n${scope}\n\n明确区分文献已报告的发现与本文提出的待检验解释。\n`, 'utf8');
+      }
+      console.log(`文献研究方案: ${protocol}`);
+      return;
+    }
     if (existsSync(protocol)) {
       console.log(`保留已冻结方案: ${protocol}`);
       await this.runPlannedExperiments('pilot');
@@ -881,7 +933,8 @@ export class PaperPipeline {
 
   // ===== 阶段 4: 大纲生成 =====
   private async stageOutlineGeneration(): Promise<void> {
-    if ((this.state as LiteratureRevisionState).literatureRevision && this.state.outline) {
+    if (this.state.outline && ((this.state as LiteratureRevisionState).literatureRevision
+      || this.state.outline.nodes.some((node) => node.id === 'literature-evidence-findings'))) {
       console.log('[DSH targeted repair] Existing approved outline retained.');
       return;
     }
@@ -944,7 +997,8 @@ export class PaperPipeline {
     const evidenceContext = await this.loadValidatedResultEvidence();
     // 只写三级节点（叶子节点）
     const tasks = writingTasks(this.state.outline.nodes);
-    const allLeafNodes = tasks.filter((task) => includeUnmatched || task.stage === this.state.stage).map((task) => task.node);
+    const allLeafNodes = tasks.filter((task) => includeUnmatched || task.stage === this.state.stage).map((task) => task.node)
+      .sort((a, b) => Number(isAbstractHeading(a.title)) - Number(isAbstractHeading(b.title)));
     const leafNodes = allLeafNodes.filter((node) => {
       if (this.state.sections.some((section) => section.nodeId === node.id && section.status === 'completed')) return false;
       return true;
@@ -954,6 +1008,9 @@ export class PaperPipeline {
 
     for (let i = 0; i < leafNodes.length; i++) {
       const node = leafNodes[i];
+      const taskIndex = tasks.findIndex((task) => task.node.id === node.id);
+      const precedingNodeIds = new Set(tasks.slice(Math.max(0, taskIndex - 2), taskIndex).map((task) => task.node.id));
+      const sectionEvidence = scopeConditionalNetworkEvidence(evidenceContext, node.title);
       let section = this.state.sections.find((item) => item.nodeId === node.id);
       if (section?.status === 'completed') {
         console.log(`  [${i + 1}/${leafNodes.length}] 已保存，跳过: ${node.title}`);
@@ -985,21 +1042,32 @@ export class PaperPipeline {
       console.log(`  [${i + 1}/${leafNodes.length}] 撰写: ${node.title}（从第 ${completed + 1}/${total} 段继续）`);
 
       for (let paragraphIndex = completed + 1; paragraphIndex <= total; paragraphIndex++) {
-        const previousSections = this.state.sections.filter((item) => item.nodeId !== node.id);
-        const result = await writeSectionParagraph(node, {
-          previousSections,
+        this.reportWork(`${node.title} · 第 ${paragraphIndex}/${total} 段`);
+        const previousSections = this.state.sections.filter((item) => item.status === 'completed'
+          && precedingNodeIds.has(item.nodeId));
+        const paragraphOptions: Parameters<typeof writeSectionParagraph>[1] = {
+          previousSections: isAbstractHeading(node.title) ? this.state.sections.filter((item) => item.status === 'completed' && item !== section) : previousSections,
           currentSection: section.content,
           papers: this.state.papers,
           notes: this.state.notes,
           language,
           journalInstructions: this.researchInstructions(),
-          evidenceContext,
+          evidenceContext: sectionEvidence,
           paragraphIndex,
           totalParagraphs: total,
           targetWords: paragraphPlan.wordsPerParagraph,
-        });
+        };
+        let result = await writeSectionParagraph(node, paragraphOptions);
+        if (!result.data || isWritingRefusal(result.data.content)) {
+          assertRecoverableContentFailure(result.error || '');
+          this.reportWork(`自动修复 · ${node.title} 第 ${paragraphIndex}/${total} 段`);
+          result = await writeSectionParagraph(node, {
+            ...paragraphOptions,
+            journalInstructions: paragraphOptions.journalInstructions + '\nWrite only evidence-supported manuscript prose. Omit unsupported claims. Never put tool status, refusals or requests to the author into the manuscript.',
+          });
+        }
 
-        if (!result.success || !result.data) {
+        if (!result.success || !result.data || isWritingRefusal(result.data.content)) {
           assertRecoverableContentFailure(result.error || 'No body prose returned');
           this.saveState();
           const questionId = `paragraph:${node.id}:${paragraphIndex}`;
@@ -1048,6 +1116,12 @@ export class PaperPipeline {
     assertPrimaryExperimentScope(this.outputDir, this.state.metadata.resultsFile);
     const resultsFile = this.state.metadata.resultsFile;
     if (!resultsFile || !existsSync(resolve(resultsFile))) throw new Error('缺少实验结果，禁止开始论文行文');
+    const literatureEvidence = auditLiteratureEvidence(this.outputDir, resultsFile);
+    if (!literatureEvidence.passed) throw new Error(literatureEvidence.detail);
+    if (literatureEvidence.applies) {
+      const synthesis = await readFile(resolve(resultsFile), 'utf8');
+      return `Source: ${resolve(resultsFile)}\n${synthesis.length > 24000 ? synthesis.slice(0, 24000) + '\n[TRUNCATED: use only complete visible claims]' : synthesis}`;
+    }
     const validationPath = join(this.milestoneDir, 'data-validation.json');
     if (!existsSync(validationPath)) throw new Error('缺少机器可读数据验收报告，禁止开始论文行文');
     const validation = JSON.parse(await readFile(validationPath, 'utf8')) as { status?: string; sha256?: string; empiricalManifestSha256?: string };
@@ -1086,6 +1160,10 @@ export class PaperPipeline {
 
   // ===== 实验执行与数据验收 =====
   private async stageExperimentExecution(): Promise<void> {
+    if (isLiteratureStudy(this.outputDir, this.state.metadata.resultsFile)) {
+      console.log('文献分析进入筛选、原文提取和综合证据验收。');
+      return;
+    }
     if (await this.runPlannedExperiments('formal')) return;
     const result = await runExperiment(this.state.metadata.experimentCommand || '', this.logsDir, this.state.metadata.resultsFile);
     if (!result.success || !result.data) throw new Error(result.error || '实验程序未成功完成');
@@ -1094,6 +1172,7 @@ export class PaperPipeline {
 
   /** Execute a project-owned pilot/batch plan without inventing commands or rerunning accepted work. */
   private async runPlannedExperiments(phase: 'pilot' | 'formal'): Promise<boolean> {
+    if (isLiteratureStudy(this.outputDir, this.state.metadata.resultsFile)) return false;
     const planFile = join(this.milestoneDir, 'experiment-plan.json');
     if (!existsSync(planFile)) return false;
     const plan = JSON.parse(await readFile(planFile, 'utf8')) as ExperimentPlan;
@@ -1127,6 +1206,24 @@ export class PaperPipeline {
   }
 
   private async stageDataValidation(): Promise<void> {
+    let evidence = auditLiteratureEvidence(this.outputDir, this.state.metadata.resultsFile);
+    if (evidence.applies) {
+      await this.ensureProjectDirs();
+      const evidencePath = join(this.milestoneDir, 'literature-evidence.json');
+      if (!evidence.passed && !existsSync(evidencePath) && canPrepareAbstractSynthesis(this.outputDir)) {
+        try {
+          await this.prepareLiteratureEvidence();
+          evidence = auditLiteratureEvidence(this.outputDir, this.state.metadata.resultsFile);
+        } catch (error) {
+          const reason = error instanceof Error ? error.message : String(error);
+          await this.writeLiteratureEvidenceReport(false, reason);
+          throw error;
+        }
+      }
+      await this.writeLiteratureEvidenceReport(evidence.passed, evidence.detail);
+      if (!evidence.passed) throw new Error(evidence.detail);
+      return;
+    }
     const result = await validateExperimentResults(this.state.metadata.resultsFile || '', this.milestoneDir, {
       analysisPlanFile: integratedProtocol(this.state) || join(this.milestoneDir, 'analysis-plan.md'),
       empiricalManifestFile: join(this.milestoneDir, 'reproducibility', 'empirical-manifest.json'),
@@ -1153,9 +1250,49 @@ export class PaperPipeline {
     console.log(`数据验收: ${result.data}`);
   }
 
+  /** Prepare source evidence within the same run, before any dependent prose. */
+  private async prepareLiteratureEvidence(): Promise<void> {
+    const discovery = JSON.parse(await readFile(join(this.stateDir, 'topic-discovery.json'), 'utf8')) as { searchQuery?: string };
+    const question = this.loadSelectedTopic()?.researchQuestion || this.state.topic;
+    const queries = [...(discovery.searchQuery || '').split(/\s*\|\s*|\s*;\s*/u), this.state.metadata.originalTopic || this.state.topic, question];
+    const result = await prepareLiteratureSynthesis({ project: this.outputDir, question, queries, progress: (detail) => this.reportWork(detail) });
+    this.state.metadata.resultsFile = result.resultsFile;
+    this.state.papers = mergePapersById([...this.state.papers, ...result.papers]);
+    const accepted = auditLiteratureEvidence(this.outputDir, result.resultsFile);
+    if (!accepted.passed) throw new Error(accepted.detail);
+    await this.prepareManuscriptForNewEvidence(result.papers.map((paper) => paper.id));
+    this.saveState();
+  }
+
+  /** Preserve the audit of the old evidence version and schedule a findings section for the new one. */
+  private async prepareManuscriptForNewEvidence(sourceIds: string[]): Promise<void> {
+    const previous = this.state as PipelineState & { qualityReviewProgress?: unknown; finalReviewFeedback?: unknown };
+    if (previous.qualityReviewProgress || previous.finalReviewFeedback) {
+      const history = JSON.stringify({ quality: previous.qualityReviewProgress, final: previous.finalReviewFeedback }, null, 2);
+      const digest = createHash('sha256').update(history).digest('hex').slice(0, 12);
+      await writeFile(join(this.stateDir, `review-before-literature-evidence-${digest}.json`), history, 'utf8');
+      delete previous.qualityReviewProgress;
+      delete previous.finalReviewFeedback;
+    }
+    const nodes = this.state.outline?.nodes;
+    if (!nodes || nodes.some((node) => node.id === 'literature-evidence-findings')) return;
+    const before = nodes.findIndex((node) => /discussion|conclusion|implications?|讨论|启示|结论/i.test(node.title));
+    nodes.splice(before < 0 ? nodes.length : before, 0, {
+      id: 'literature-evidence-findings', level: 1, title: this.journalProfile ? 'Literature Synthesis Results' : '文献证据综合结果',
+      estimatedWords: 650, supportingPapers: sourceIds,
+    });
+  }
+
+  /** Write one current evidence status report, including recoverable failures. */
+  private async writeLiteratureEvidenceReport(passed: boolean, detail?: string): Promise<void> {
+    await writeFile(this.outputPath('data-validation.md'), `# 文献研究证据验收\n\nStatus: ${passed ? 'PASS' : 'BLOCKED'}\n\n${detail || '已核对筛选记录、原文摘录及研究发现的对应关系。'}\n`, 'utf8');
+  }
+
   // ===== 阶段 6: 引用核验 =====
   private async stageCitationVerification(): Promise<void> {
-    if (!auditLiteratureCompleteness(this.state).passed && !(this.state as LiteratureRevisionState).literatureRevision) {
+    await this.saveReadableDraft();
+    if (!auditLiteratureCompleteness(this.state).passed && !(this.state as LiteratureRevisionState).literatureRevision
+      && !renderCanonicalMarkdown(this.state.sections) && literatureSections(this.state).length > 0) {
       requestLiteratureRevision(this.state, 'Citation-stage completeness check requires a separate result-directed literature preparation and targeted writing phase.');
       return;
     }
@@ -1204,16 +1341,21 @@ export class PaperPipeline {
       finishTask(this.state, this.state.stage, 'degraded', message);
     }
     this.saveState();
+    await this.writeDraftMarkerReport();
+    console.log(`[draft marker] ${message}`);
+  }
+
+  /** Keep the displayed list synchronized after successful rechecks. */
+  private async writeDraftMarkerReport(): Promise<void> {
     await this.ensureProjectDirs();
     await writeFile(this.outputPath('draft-markers.md'), [
       '# Draft markers',
       '',
       'These items stay with the draft. Writing continues. None of them clears the delivery gate or marks the manuscript submission-ready.',
       '',
-      ...markers.map((item) => `- ${item}`),
+      ...(this.state.metadata.draftMarkers || []).map((item) => `- ${item}`),
       '',
     ].join('\n'), 'utf8');
-    console.log(`[draft marker] ${message}`);
   }
 
   /** Enforce completeness separately from attribution and scientific validity. */
@@ -1224,6 +1366,8 @@ export class PaperPipeline {
       await this.recordDraftMarker(`Literature completeness is not met; see ${this.outputPath('literature-completeness-report.md')}`);
       return false;
     }
+    this.state.metadata.draftMarkers = this.state.metadata.draftMarkers?.filter((marker) =>
+      !/\] Literature completeness is not met; see |\] 近五年文献仅 \d+\/\d+，低于30%/.test(marker));
     return true;
   }
 
@@ -1272,7 +1416,7 @@ export class PaperPipeline {
     await this.assertLiteratureComplete();
     await this.ensureProjectDirs();
     const reviewInstructions = await this.scientificReviewInstructions();
-    this.assertReviewContext(reviewInstructions);
+    await this.prepareReviewContext(reviewInstructions);
     const feedbackContextHash = createHash('sha256').update(reviewInstructions).digest('hex');
     const evidenceOnly = Boolean((this.state as PipelineState & { deliveryEvidencePrepared?: unknown }).deliveryEvidencePrepared)
       || (this.state as LiteratureRevisionState).literatureRevision?.status === 'completed';
@@ -1280,8 +1424,14 @@ export class PaperPipeline {
     const rounds = evidenceOnly || finalReviewFeedbackStarted(this.state, feedbackContextHash) ? [] : await runQualityReviewRounds(this.state, {
       contextHash: createHash('sha256').update(JSON.stringify({ reviewInstructions,
         primary: getRoute('quality'), secondary: getRoute('qualityCrossReview') })).digest('hex'),
-      review: (task) => reviewWithAdjudication(this.state.sections, reviewInstructions, task, join(this.stateDir, 'scientific-review-responses')),
-      revise: (reviews, save) => reviseSectionsFromReviews(this.state.sections, reviews, reviewInstructions, save),
+      review: (task) => {
+        this.reportWork('跨模型评审 · 核对论证与证据');
+        return reviewWithAdjudication(this.state.sections, reviewInstructions, task, join(this.stateDir, 'scientific-review-responses'));
+      },
+      revise: (reviews, save) => {
+        this.reportWork('自动修复 · 按评审意见修改相关章节');
+        return reviseSectionsFromReviews(this.state.sections, reviews, reviewInstructions, save);
+      },
       save: () => this.saveState(),
     });
     for (const result of rounds) {
@@ -1309,15 +1459,15 @@ export class PaperPipeline {
 
   // ===== 阶段 9: 格式排版 =====
   private async stageFormatting(): Promise<void> {
-    await this.refreshFinalCitationEvidence();
-    console.log('格式排版：统一标题层级、引用格式、图表编号');
-    // 格式调整主要在导出阶段处理
-    // 这里可以添加统一的格式检查
+    await this.saveReadableDraft();
+    console.log('Markdown 稿件已保存；图表装配和终稿引用复核在交付阶段执行。');
   }
 
   // ===== 投稿包门禁 =====
   private async stageSubmissionReadiness(): Promise<void> {
     await this.ensureSubmissionDocuments();
+    await this.assertLiteratureComplete();
+    await this.writeDraftMarkerReport();
 
     // Core required documents (must exist)
     const coreRequired = [
@@ -1349,13 +1499,14 @@ export class PaperPipeline {
     const gates = deliveryGateStatuses({ data: reportText('data-validation.md'), citations: reportText('citation-verification-report.md'),
       quality: reportText('paper-quality-report.md'), scientific: reportText('scientific-review.md'), docx: reportText('docx-quality-report.md'),
       finalCitations: reportText('final-citation-verification-report.md'), finalScientific: reportText('final-scientific-review.md') });
-    const deliveryBlocked = missingCore.length > 0 || openFeedback.length > 0
+    const researchEvidence = auditLiteratureEvidence(this.outputDir, this.state.metadata.resultsFile);
+    const deliveryBlocked = !researchEvidence.passed || missingCore.length > 0 || openFeedback.length > 0
       || (this.state.metadata.draftMarkers?.length || 0) > 0 || !literature.passed || Object.values(gates).some((passed) => !passed);
 
     const checklist = `# Submission Readiness
 
 ## Core Quality Gates
-- [${gates.data ? 'x' : ' '}] 实验数据验收
+- [${gates.data && researchEvidence.passed ? 'x' : ' '}] ${researchEvidence.applies ? '文献研究证据验收' : '实验数据验收'}
 - [${gates.citations && gates.finalCitations ? 'x' : ' '}] 引用核验
 - [${gates.scientific && gates.finalScientific ? 'x' : ' '}] 独立科技质量审查
 - [${gates.docx && gates.quality ? 'x' : ' '}] DOCX 导出质量检查
@@ -1372,6 +1523,8 @@ export class PaperPipeline {
 - [ ] 核对目标期刊当天要求
 
 Status: ${deliveryBlocked ? 'BLOCKED' : 'READY FOR AUTHOR CONFIRMATION'}
+
+Checkpoint evidence SHA256: ${createHash('sha256').update(JSON.stringify([this.state.sections, this.state.papers])).digest('hex')}
 `;
 
     const pendingReview = ['scientific-review.md', 'final-scientific-review.md'].flatMap((name) => {
@@ -1383,9 +1536,6 @@ Status: ${deliveryBlocked ? 'BLOCKED' : 'READY FOR AUTHOR CONFIRMATION'}
       + `\n## Literature Completeness\n\nStatus: ${literature.passed ? 'PASS' : 'BLOCKED'}\n${literature.issues.map((issue) => `- ${issue}`).join('\n')}\n`
       + (pendingReview.length ? `\n## Unresolved Submission Requirements\n\n${pendingReview.join('\n')}\n\nSubmission status: BLOCKED\n` : ''), 'utf8');
 
-    if (missingCore.length > 0 && !this.state.metadata.draftMarkers?.length) throw new Error(`投稿前仍缺少产物: ${missingCore.join(', ')}`);
-    if (openFeedback.length > 0) throw new Error(`投稿前仍有 ${openFeedback.length} 项研究者异议未处理；查看 ${join(this.milestoneDir, 'research-feedback.jsonl')}`);
-    await this.assertLiteratureComplete();
     if (deliveryBlocked) {
       this.state.metadata.awaitingApproval = 'submission-readiness';
       console.log('草稿文件已保留；真实门禁尚未全部通过，投稿清单为 BLOCKED，等待定点修复或作者输入。');
@@ -1434,8 +1584,23 @@ Status: ${deliveryBlocked ? 'BLOCKED' : 'READY FOR AUTHOR CONFIRMATION'}
   }
 
   // ===== 阶段 10: 输出交付 =====
-  private async stageExport(): Promise<void> {
-    console.log('正在导出论文...');
+  private async stageExport(allowScientificRepair = true): Promise<void> {
+    console.log('正在生成并审查 Markdown 终稿...');
+    try { await this.loadValidatedResultEvidence(); }
+    catch (error) {
+      await this.saveReadableDraft();
+      const reason = error instanceof Error ? error.message : String(error);
+      await this.recordDraftMarker(`当前研究证据未通过复核：${reason}`);
+      return;
+    }
+    resolveTaskMarkers(this.state, 'export');
+    const saved = await readFile(this.outputPath('paper-full.md'), 'utf8').catch(() => undefined);
+    if (saved && !this.state.metadata.acceptedDocxFile && this.state.metadata.reviewedMarkdownSha256 === createHash('sha256').update(saved).digest('hex')
+      && !(this.state.metadata.draftMarkers?.length)) {
+      await this.convertReviewedManuscript(saved);
+      return;
+    }
+    await this.saveReadableDraft();
     try { await this.refreshFinalCitationEvidence(); }
     catch (error) {
       const message = error instanceof Error ? error.message : String(error);
@@ -1443,31 +1608,50 @@ Status: ${deliveryBlocked ? 'BLOCKED' : 'READY FOR AUTHOR CONFIRMATION'}
       await this.recordDraftMarker(`Final citation check incomplete; unvalidated draft only: ${message}`);
     }
 
-    const title = this.state.metadata.draftMarkers?.length ? `UNVALIDATED DRAFT - ${this.state.topic}` : this.state.topic;
+    const title = this.state.topic;
     const exportSections = outlineSections(this.state.sections, this.state.outline);
     const authorBlock = this.manuscriptAuthorBlock();
+    const exportOptions = { title, authorBlock, outputDir: this.finalDir, projectDir: this.outputDir, citationStyle: 'GB-T-7714' as const };
+    let markdown: string;
+    try { markdown = await buildSubmissionMarkdown(exportSections, this.state.papers, exportOptions, this.finalDir); }
+    catch (error) {
+      await this.recordDraftMarker(`Markdown 图表或排版装配失败：${error instanceof Error ? error.message : String(error)}`);
+      await writeFile(this.outputPath('docx-quality-report.md'), '# DOCX Export Gate\n\nStatus: BLOCKED\n\nMarkdown assembly incomplete.\n', 'utf8');
+      return;
+    }
+    const markdownQuality = validateMarkdownPaper(markdown);
+    await writeFile(this.outputPath('paper-quality-report.md'), formatPaperQualityReport('Final Markdown Quality Gate', markdownQuality), 'utf-8');
+    if (!markdownQuality.passed) await this.recordDraftMarker(`Markdown 终稿质量门禁未通过；见 ${this.outputPath('paper-quality-report.md')}`);
+    const abstract = exportSections.find((section) => isAbstractHeading(section.title));
+    if (!abstract?.content.trim() || isWritingRefusal(abstract.content)) await this.recordDraftMarker('缺少可用摘要；摘要必须概括研究问题、方法、主要发现和结论。');
 
-    // 导出 Word
-    const docxResult = await exportToDocx(exportSections, this.state.papers, {
-      title,
-      authorBlock,
-      outputDir: this.finalDir,
-      projectDir: this.outputDir,
-      citationStyle: 'GB-T-7714',
-    });
-
-    if (!docxResult.success || !docxResult.data) throw new Error(docxResult.error || 'Word 导出失败');
-    const exportedMarkdownPath = docxResult.data.filePath.replace(/\.docx$/i, '.md');
-    const exportedMarkdown = await readFile(exportedMarkdownPath, 'utf-8');
-    const exportedSourceReport = validateMarkdownPaper(exportedMarkdown);
-    const docxQuality = await validateDocxFile(docxResult.data.filePath, exportedSourceReport.metrics);
-    await writeFile(this.outputPath('docx-quality-report.md'), formatPaperQualityReport('DOCX Quality Gate', docxQuality), 'utf-8');
-    if (!docxQuality.passed) await this.recordDraftMarker(`Word 导出后质量门禁未通过；见 ${this.outputPath('docx-quality-report.md')}`);
     let finalReview: Awaited<ReturnType<typeof reviewWithAdjudication>>;
     try {
       const instructions = await this.scientificReviewInstructions();
-      this.assertReviewContext(instructions);
-      finalReview = await reviewWithAdjudication(markdownToReviewSections(exportedMarkdown), instructions, 'quality', join(this.stateDir, 'scientific-review-responses'));
+      const cache = join(this.stateDir, 'scientific-review-responses');
+      const sections = markdownToReviewSections(markdown);
+      finalReview = await reviewWithAdjudication(sections, instructions, 'quality', cache);
+      if (finalReview.failureKind === 'review-response') {
+        this.reportWork('自动复审 · 纠正评审输出与原文对应关系');
+        finalReview = await reviewWithAdjudication(sections, instructions
+          + '\nFinal grounding pass: cite exact contiguous manuscript text. A number in source evidence alone is not a number asserted by the paper. Report a numeric conflict only when both values and the comparable scope can be located in the two inputs.', 'qualityCrossReview', cache);
+      }
+      if (allowScientificRepair && finalReview.success && finalReview.data && manuscriptReviewBlocked(finalReview.data)) {
+        const actionable = manuscriptRevisionReview(finalReview.data);
+        if (actionable.findings.length) {
+          this.reportWork('自动修复 · 按终稿评审意见修改并重新核验');
+          const revision = await reviseSectionsFromReviews(this.state.sections, [actionable], instructions, (updated) => {
+            this.state.sections = updated;
+            this.saveState();
+          });
+          if (revision.success && revision.data) {
+            this.state.sections = revision.data.sections;
+            this.saveState();
+            return await this.stageExport(false);
+          }
+          assertRecoverableContentFailure(revision.error || '终稿定点改稿未返回结果');
+        }
+      }
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
       assertRecoverableContentFailure(message);
@@ -1475,60 +1659,137 @@ Status: ${deliveryBlocked ? 'BLOCKED' : 'READY FOR AUTHOR CONFIRMATION'}
     }
     if (!finalReview.success || !finalReview.data) {
       assertRecoverableContentFailure(finalReview.error || 'Final scientific review unavailable');
+      if (finalReview.failureKind === 'request' && /HTTP\s+50[0234]\b|\[50[0234]\]/i.test(finalReview.error || '')
+        && !/billing|balance|quota|扣费异常|余额不足|额度不足/i.test(finalReview.error || '')) {
+        throw new Error('PAPER_REVIEW_UPSTREAM_RETRY: 科学复审遇到上游 HTTP 5xx，交回后台限次续跑');
+      }
       await this.recordDraftMarker(`Final scientific review unavailable; draft only: ${finalReview.error || 'No result'}`);
     } else await writeFile(this.outputPath('final-scientific-review.md'), formatScientificReview(finalReview.data), 'utf-8');
     const finalBlocked = !finalReview.data || manuscriptReviewBlocked(finalReview.data);
     if (finalBlocked) await this.recordDraftMarker(`最终稿外审未通过；见 ${this.outputPath('final-scientific-review.md')}`);
-    console.log(`Word 文档: ${docxResult.data.filePath} (${docxResult.data.format})`);
 
-    // 导出 LaTeX
+    const citationReport = existsSync(this.outputPath('final-citation-verification-report.md'))
+      ? readFileSync(this.outputPath('final-citation-verification-report.md'), 'utf-8') : '';
+    const citationsPassed = /## Final Draft Citation Binding[\s\S]*?- Status: PASS/i.test(citationReport);
+    const manuscriptReady = markdownQuality.passed && !finalBlocked && citationsPassed
+      && auditLiteratureCompleteness(this.state).passed && !(this.state.metadata.draftMarkers?.length);
+    if (!manuscriptReady) {
+      await this.saveReadableDraft();
+      await writeFile(this.outputPath('docx-quality-report.md'), '# DOCX Export Gate\n\nStatus: BLOCKED\n\nDOCX was withheld because the final Markdown manuscript has unresolved quality, citation, literature, or review gates.\n', 'utf-8');
+      console.log('终稿门禁未通过；保留 Markdown，不生成 DOCX。');
+      return;
+    }
+
+    await writeFile(this.outputPath('paper-full.md'), markdown, 'utf8');
+    this.state.metadata.reviewedMarkdownSha256 = createHash('sha256').update(markdown).digest('hex');
+    delete this.state.metadata.acceptedDocxFile;
+    if (!await this.convertReviewedManuscript(markdown)) return;
+
     const latexResult = await exportToLatex(exportSections, this.state.papers, {
-      title,
-      authorBlock,
-      outputDir: this.finalDir,
-      template: 'ctex',
+      title, authorBlock, outputDir: this.finalDir, template: 'ctex',
     });
+    if (!latexResult.success) console.warn(latexResult.error || 'LaTeX 导出失败');
+  }
 
-    if (latexResult.success && latexResult.data) {
-      console.log(`LaTeX 源文件: ${latexResult.data.texPath}`);
-      console.log(`BibTeX: ${latexResult.data.bibPath}`);
-    } else throw new Error(latexResult.error || 'LaTeX 导出失败');
+  /** Retry conversion from the same reviewed Markdown without paying for another content review. */
+  private async convertReviewedManuscript(markdown: string): Promise<boolean> {
+    this.reportWork('Markdown 已定稿 · 转换 DOCX');
+    try {
+      const docxResult = await exportToDocx([], [], {
+        title: this.state.topic, outputDir: this.finalDir, projectDir: this.outputDir, reviewedMarkdown: markdown,
+      });
+      if (!docxResult.success || !docxResult.data) throw new Error(docxResult.error || 'Word 导出失败');
+      const docxPath = docxResult.data.filePath;
+      const docxQuality = await validateDocxFile(docxPath, validateMarkdownPaper(markdown).metrics);
+      await writeFile(this.outputPath('docx-quality-report.md'), formatPaperQualityReport('DOCX Quality Gate', docxQuality), 'utf-8');
+      if (!docxQuality.passed) throw new Error('DOCX 导出后质量检查未通过');
+      this.state.metadata.acceptedDocxFile = basename(docxPath);
+      this.saveState();
+      console.log(`Word 文档: ${docxPath}`);
+      return true;
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      await writeFile(this.outputPath('docx-quality-report.md'), `# DOCX Export Gate\n\nStatus: BLOCKED\n\n${message}\n\nThe reviewed Markdown manuscript remains available at ${this.outputPath('paper-full.md')}.\n`, 'utf-8');
+      await this.recordDraftMarker(`终稿 DOCX 导出失败；Markdown 稿件已保留：${message}`);
+      return false;
+    }
+  }
 
-    // 保存完整 Markdown
-    const mdContent = [authorBlock, buildSectionsMarkdown(exportSections)].filter(Boolean).join('\n\n');
-    await writeFile(this.outputPath('paper-full.md'), mdContent, 'utf-8');
-    console.log(`完整 Markdown: ${this.outputPath('paper-full.md')}`);
+  /** Save the readable working manuscript independently of conversion and review. */
+  private async saveReadableDraft(): Promise<void> {
+    const sections = outlineSections(this.state.sections, this.state.outline).filter((section) => section.content.trim());
+    if (!sections.length) return;
+    delete this.state.metadata.reviewedMarkdownSha256;
+    delete this.state.metadata.acceptedDocxFile;
+    const markdown = renderCanonicalMarkdown(this.state.sections)
+      || buildMarkdown(sections, this.state.papers, { title: this.state.topic, authorBlock: this.manuscriptAuthorBlock(), citationStyle: 'GB-T-7714' });
+    await writeFile(this.outputPath('paper-full.md'), '<!-- DSH: working draft; check current review status -->\n\n' + markdown, 'utf8');
+    this.saveState();
+  }
+
+  /** Persist live work detail together with the owning stage. */
+  private reportWork(detail: string): void {
+    this.state.metadata.currentWork = { stage: this.state.stage, detail };
+    this.saveState();
   }
 
   private async refreshFinalCitationEvidence(): Promise<void> {
     this.state.sections = refreshCitationContexts(this.state.sections);
     this.saveState();
-    const result = { data: await verifyDraftCitations(this.state, join(this.stateDir, 'citation-recovery', 'verification')) };
-    const problems = result.data.filter((item) => item.status !== 'verified');
+    const cacheDir = join(this.stateDir, 'citation-recovery');
+    let assessments = await verifyDraftCitations(this.state, join(cacheDir, 'verification'));
+    for (let round = 1; round <= 2; round++) {
+      const failures = assessments.filter((item) => item.status !== 'verified');
+      if (!failures.length) break;
+      this.reportWork(`自动修复终稿引用 · 第 ${round}/2 轮 · ${failures.length} 处待处理`);
+      const repaired = await recoverDraftCitations(this.state, failures,
+        { evidence: await this.loadValidatedResultEvidence(), cacheDir: join(cacheDir, 'paragraphs') }, () => this.saveState());
+      if (!repaired) break;
+      await this.saveReadableDraft();
+      assessments = await verifyDraftCitations(this.state, join(cacheDir, 'verification'), { results: assessments, route: getRoute('citation') });
+    }
+    const problems = assessments.filter((item) => item.status !== 'verified');
+    const passed = assessments.length > 0 && problems.length === 0;
     const recencyAudit = this.citationRecencyAudit();
     const report = [
-      generateVerificationReport(result.data),
+      generateVerificationReport(assessments),
       recencyAudit.report,
       '## Final Draft Citation Binding',
       '',
-      `- Status: ${problems.length === 0 ? 'PASS' : 'BLOCKED'}`,
+      `- Status: ${passed ? 'PASS' : 'BLOCKED'}`,
       '- Scope: exported manuscript after polishing and cross-model revision.',
       '',
     ].join('\n');
     await writeFile(this.outputPath('final-citation-verification-report.md'), report, 'utf-8');
-    if (problems.length > 0) {
+    if (!passed) {
       await this.recordDraftMarker(`终稿引用核验未通过；见 ${this.outputPath('final-citation-verification-report.md')}`);
     }
     await this.assertLiteratureComplete();
   }
 
-  /** A workflow upgrade cannot silently reset a paid cross-review budget. */
-  private assertReviewContext(instructions: string): void {
-    const previous = (this.state as PipelineState & { qualityReviewProgress?: { contextHash?: string; rounds?: unknown[] } }).qualityReviewProgress;
+  /** Keep the review history and resume the applicable context without an author approval loop. */
+  private async prepareReviewContext(instructions: string): Promise<void> {
+    const state = this.state as PipelineState & {
+      qualityReviewProgress?: { contextHash?: string; rounds?: unknown[] };
+      finalReviewFeedback?: unknown;
+    };
+    const previous = state.qualityReviewProgress;
     if (!previous?.rounds?.length || !previous.contextHash) return;
     const expected = createHash('sha256').update(JSON.stringify({ reviewInstructions: instructions,
       primary: getRoute('quality'), secondary: getRoute('qualityCrossReview') })).digest('hex');
-    if (previous.contextHash !== expected) throw new Error('Review context changed; previous budget retained. Author approval is required for a new audit, not an automatic paid reset.');
+    if (previous.contextHash === expected) return;
+    const archivePath = (contextHash: string) => join(this.stateDir, `scientific-review-context-${contextHash}.json`);
+    if (/^[a-f0-9]{64}$/.test(previous.contextHash)) {
+      await writeFile(archivePath(previous.contextHash), JSON.stringify({ quality: previous, final: state.finalReviewFeedback }), 'utf8');
+    }
+    const archived = await readFile(archivePath(expected), 'utf8').catch((error) => {
+      if (error.code === 'ENOENT') return undefined;
+      throw error;
+    });
+    const saved = archived ? JSON.parse(archived) as { quality?: typeof previous; final?: unknown } : undefined;
+    state.qualityReviewProgress = saved?.quality;
+    state.finalReviewFeedback = saved?.final;
+    this.reportWork('审查上下文已更新 · 自动复审当前稿件');
   }
 
   // ===== 状态持久化 =====
@@ -1838,6 +2099,16 @@ function createParagraphPlan(
 function countSavedParagraphs(content: string): number {
   if (!content.trim()) return 0;
   return content.trim().split(/\n\s*\n/).filter(Boolean).length;
+}
+
+/** Match manuscript abstract headings in supported languages. */
+function isAbstractHeading(title: string): boolean {
+  return /^(?:abstract|摘要)(?:\s|[:：]|$)/i.test(title.trim());
+}
+
+/** Reject model status messages before storing them as manuscript paragraphs. */
+function isWritingRefusal(content: string): boolean {
+  return /^\s*(?:#+\s*)?(?:抱歉|对不起|我(?:目前|暂时)?(?:无法|不能)|无法(?:撰写|生成|提供)|I(?:’m|'m| am) sorry|I (?:cannot|can’t|can't|am unable to)\b|As an AI\b)/i.test(content);
 }
 
 // ===== CLI 入口 =====

@@ -109,6 +109,9 @@ export interface PipelineState {
     paperProjectId?: string;
     awaitingApproval?: PipelineStage;
     draftMarkers?: string[];
+    currentWork?: { stage: PipelineStage; detail: string };
+    reviewedMarkdownSha256?: string;
+    acceptedDocxFile?: string;
     pendingQuestion?: {
       id: string;
       stage: PipelineStage;
